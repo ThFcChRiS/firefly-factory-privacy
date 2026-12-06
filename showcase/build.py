@@ -129,8 +129,8 @@ def html_page(title, description, canonical, base, body, image=None, token=None)
 <meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(description)}">
 <meta property="og:url" content="{e(canonical)}">{social_image}{verification}
 <link rel="stylesheet" href="{e(urlsplit(base).path)}style.css"></head>
-<body><a class="skip" href="#main">Skip to content</a><header class="shell"><a href="{e(urlsplit(base).path)}">Elowen <span>Digital Studios</span></a><a href="{SHOP}">Etsy shop ↗</a></header>
-<main class="shell" id="main">{body}</main><footer class="shell"><span>Elowen Digital Studios</span><a href="{e(urlsplit(base).path)}../ElowenDigitalStudios/">Privacy policy</a></footer></body></html>
+<body><a class="skip" href="#main">Skip to content</a><header class="shell"><a href="{e(urlsplit(base).path)}">Elowen <span>Digital Studios</span></a><a href="{SHOP}">Etsy shop</a></header>
+<main class="shell" id="main">{body}</main><footer class="shell"><span>Elowen Digital Studios</span><a href="https://thfcchris.github.io/firefly-factory-privacy/ElowenDigitalStudios/">Privacy policy</a></footer></body></html>
 '''
 
 
@@ -231,7 +231,7 @@ def build(manifest, evidence, asset_root, output, base, now, feed_mode="offline"
             cards = "".join(card(path, {**i, "assets": i["_rendered_assets"]})
                             for i in items if i["category"] == category)
             sections.append(f'<section><h2>{escape(category.replace("-", " ").title())}</h2><div class="grid">{cards}</div></section>')
-        intro = f'<div class="hero"><h1>Art for the<br>rooms you love.</h1><p>Explore wall art from Elowen Digital Studios.</p><a class="button" href="{SHOP}">Browse the Etsy shop ↗</a></div>'
+        intro = f'<div class="hero"><h1>Art for the<br>rooms you love.</h1><p>Explore wall art from Elowen Digital Studios.</p><a class="button" href="{SHOP}">Browse the Etsy shop</a></div>'
         (site / "index.html").write_text(html_page("Artwork collection", "Discover wall art by Elowen Digital Studios.", base, base, intro + "".join(sections), token=token), encoding="utf-8")
         for item in items:
             identity = item["id"]
@@ -245,7 +245,7 @@ def build(manifest, evidence, asset_root, output, base, now, feed_mode="offline"
                                   for index, a in enumerate(ordered))
                 body = (f'<a class="back" href="{path}">← Artwork gallery</a><section class="product"><div class="photos">{figures}</div>'
                         f'<div class="details"><h1>{escape(item["title"])}</h1><p>{escape(item["description"])}</p>'
-                        f'<a class="button" href="{escape(item["etsy_url"])}">Shop on Etsy ↗</a></div></section>')
+                        f'<a class="button" href="{escape(item["etsy_url"])}">Shop on Etsy</a></div></section>')
                 (folder / "index.html").write_text(html_page(item["title"], item["description"], base + product, base, body, base + ordered[0]["output"]), encoding="utf-8")
         release_mode = feed_mode == "release"
         published = []
