@@ -44,7 +44,7 @@ def release_digest(listing, release):
 
 
 def timestamp(value):
-    result = datetime.fromisoformat(value)
+    result = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     if result.tzinfo is None:
         raise ValueError("Timestamp requires an offset")
     return result.astimezone(timezone.utc)
@@ -64,11 +64,19 @@ def public_base(value):
     return value
 
 
-def verified_listings(manifest, evidence, now):
+def fresh_catalogue(evidence, now):
     checked = timestamp(evidence["checked_at_utc"])
     if evidence["shop_id"] != 67777227 or not timedelta(0) <= now - checked <= timedelta(days=3):
         raise ValueError("Supply a fresh (within 72 hours) Elowen Etsy catalogue readback")
-    current = {str(item["listing_id"]): item for item in evidence["listings"]}
+    records = evidence["listings"]
+    current = {str(item["listing_id"]): item for item in records}
+    if len(current) != len(records):
+        raise ValueError("Duplicate Etsy listing in catalogue")
+    return current
+
+
+def verified_listings(manifest, evidence, now):
+    current = fresh_catalogue(evidence, now)
     seen = set()
     for item in manifest["listings"]:
         identity = item["id"]
@@ -91,8 +99,8 @@ def verified_listings(manifest, evidence, now):
         if not item["title"].strip() or not item["description"].strip():
             raise ValueError(f"Missing product text for listing {identity}")
         variants = [slug(asset["variant"]) for asset in item["assets"]]
-        if len(variants) != 3 or len(set(variants)) != 3:
-            raise ValueError(f"Exactly three distinct variations required for listing {identity}")
+        if not variants or len(set(variants)) != len(variants):
+            raise ValueError(f"One or more distinct variations required for listing {identity}")
         yield item
 
 
@@ -220,7 +228,7 @@ def build(manifest, evidence, asset_root, output, base, now, feed_mode="offline"
                 name = f'media/{item["id"]}-{approved["variant"]}-{approved["sha256"]}.jpg'
                 rendered = render_image(asset_root, approved, site / name)
                 assets.append(dict(approved, output=name, rendered_sha256=rendered))
-            if len({a["rendered_sha256"] for a in assets}) != 3:
+            if len({a["rendered_sha256"] for a in assets}) != len(assets):
                 raise ValueError("Approved variations must have distinct promotional images")
             item["_rendered_assets"] = assets
         # Hash owner approval against source fields, then substitute generated asset URLs only for rendering.

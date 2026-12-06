@@ -17,7 +17,7 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def export(evidence, manifest, assets, drive):
+def export(evidence, manifest, assets, drive, *, required_count=None, phase="P2"):
     now = datetime.now(timezone.utc)
     candidates = list(verified_listings(manifest, evidence, now))
     approved, eligible, pending = [], set(), []
@@ -77,18 +77,23 @@ def export(evidence, manifest, assets, drive):
         pending_ids = {entry["listing_id"] for entry in pending}
         pending.extend({"listing_id": item["id"], "reason": "ACTIVE_CLEARANCE_OR_WEBSITE_APPROVAL_UNVERIFIED"}
                        for item in manifest["listings"] if item["id"] not in eligible | pending_ids)
+        if required_count is not None and len(approved) != required_count:
+            raise ValueError(f"Verified {len(approved)} eligible listings, expected {required_count}: {pending}")
         public_records = []
         for row in evidence["listings"]:
             entry = {key: row[key] for key in ("listing_id", "state") if key in row}
             public_records.append(entry)
         write(staging / "catalogue.json", {**{key: evidence[key] for key in ("shop_id", "checked_at_utc")},
                                          "listings": public_records})
-        write(staging / "clearance-manifest.json", {"pinterest_production": "HOLD", "listings": approved})
+        clearance = {"pinterest_production": "HOLD", "listings": approved}
+        if phase == "P3":
+            clearance["etsy_production"] = "HOLD"
+        write(staging / "clearance-manifest.json", clearance)
         write(staging / "pending-owner-review.json", pending)
         index = {p.relative_to(staging).as_posix(): hash_bytes(p.read_bytes())
                  for p in sorted(staging.rglob("*")) if p.is_file()}
         write(staging / "evidence-index.json", index)
-        target = drive / now.strftime("P2-%Y%m%dT%H%M%S%fZ")
+        target = drive / now.strftime(f"{phase}-%Y%m%dT%H%M%S%fZ")
         shutil.copytree(staging, target)
         for key, digest in index.items():
             if hash_bytes((target / key).read_bytes()) != digest:

@@ -6,7 +6,7 @@ Keep both production holds. This procedure only packages the approved website fo
 
 Use the existing Firefly Factory Windows Phase 33 evidence export for a fresh read-only list of active Etsy listings. Its sanitized `provider-evidence.json` must contain a complete Etsy active readback. The packager checks its hash against the completed bundle. An existing fresh, sanitized Etsy catalogue in the generator's documented shape also works with `--catalogue`.
 
-For each listing in the approval manifest, use the previously approved artwork-led, room mockup and detail files. Record their hashes, descriptive alt text, exact product link, approved title and description, and independent quality, fulfilment and website clearance. An Etsy live inventory check or a past publication receipt does not confer marketing image approval. Keep the private manifest and original artwork outside the upload.
+For each listing in the approval manifest, use one or more previously approved promotional files such as artwork-led, room mockup or detail images. Record their hashes, descriptive alt text, exact product link, approved title and description, and independent quality, fulfilment and website clearance. An Etsy live inventory check or a past publication receipt does not confer marketing image approval. Keep the private manifest and original artwork outside the upload.
 
 ## Dedicated free host
 

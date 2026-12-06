@@ -38,6 +38,26 @@ def catalogue_from_phase33(folder):
     return {"shop_id": 67777227, "checked_at_utc": evidence["observed_at"], "listings": rows}
 
 
+def package_site(manifest, evidence, assets, base, destination, *, token=None, required_count=None):
+    if manifest.get("pinterest_production") != "HOLD":
+        raise ValueError("Packaging requires pinterest_production=HOLD")
+    with TemporaryDirectory() as work:
+        output = Path(work) / "build"
+        count, _ = build(manifest, evidence, assets.resolve(), output, base,
+                         datetime.now(timezone.utc), token=token)
+        if count == 0 or (required_count is not None and count != required_count):
+            raise ValueError(f"Found {count} eligible listings. No deployment ZIP was produced.")
+        site = output / "site"
+        with ZipFile(destination, "x", compression=ZIP_DEFLATED) as archive:
+            for path in sorted(site.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(site))
+        with ZipFile(destination) as archive:
+            if archive.testzip():
+                raise ValueError("Deployment ZIP failed integrity check")
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -53,21 +73,9 @@ def main():
     if manifest.get("pinterest_production") != "HOLD":
         parser.error("P2 requires pinterest_production=HOLD in the owner manifest")
     evidence = read(args.catalogue) if args.catalogue else catalogue_from_phase33(args.phase33)
-    with TemporaryDirectory() as work:
-        output = Path(work) / "build"
-        count, _ = build(manifest, evidence, args.assets.resolve(), output, args.base,
-                         datetime.now(timezone.utc), token=args.verification_token)
-        if count == 0:
-            parser.error("No eligible listings. No deployment ZIP was produced.")
-        site = output / "site"
-        with ZipFile(args.output, "x", compression=ZIP_DEFLATED) as archive:
-            for path in sorted(site.rglob("*")):
-                if path.is_file():
-                    archive.write(path, path.relative_to(site))
-        with ZipFile(args.output) as archive:
-            if archive.testzip():
-                raise ValueError("Deployment ZIP failed integrity check")
-        print(f"Verified {args.output} with {count} eligible listings. RSS remains offline.")
+    count = package_site(manifest, evidence, args.assets, args.base, args.output,
+                         token=args.verification_token)
+    print(f"Verified {args.output} with {count} eligible listings. RSS remains offline.")
 
 
 if __name__ == "__main__":

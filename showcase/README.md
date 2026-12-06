@@ -2,10 +2,12 @@
 
 The proposed GitHub Pages route is `https://thfcchris.github.io/firefly-factory-privacy/artwork/`. Build on the showcase branch. Keep the two existing privacy pages at their current paths. The branch contains the generator, styles and tests. It contains no catalogue export, artwork or live feed.
 
+For the initial 20-listing launch and Windows handover, see [Phase P3](PHASE-P3.md).
+
 ## Owner inputs
 
 - An Etsy readback for shop `67777227`, taken within the last 72 hours, with `checked_at_utc` and a `listings` array containing each `listing_id` and current `state`. Only `active` listings enter the showcase. Export shop listing data without customer or credential data.
-- A private approval manifest and an asset directory containing the three approved promotional compositions for each listing. Use existing artwork-led, mockup and detail assets where available. Use only images cleared for public promotion. The builder checks each source hash and emits metadata-free 1000 × 1500 JPEGs. Keep original print masters outside the asset directory and upload only the generated site.
+- A private approval manifest and an asset directory containing one or more approved promotional compositions for each listing. Use existing artwork-led, mockup and detail assets where available. Use only images cleared for public promotion. The builder checks each source hash and emits metadata-free 1000 × 1500 JPEGs. Keep original print masters outside the asset directory and upload only the generated site.
 - A public website hostname Pinterest permits the Elowen account to claim. Check that it is available for Elowen before claiming any GitHub Pages hostname shared with another project or Pinterest account.
 
 Use this manifest shape. Replace illustrative values with verified data. Add a separate release entry for each approved variation.
