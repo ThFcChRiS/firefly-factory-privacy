@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+from io import BytesIO
 from pathlib import Path
 import shutil
 import tempfile
@@ -29,6 +30,9 @@ def export(evidence, manifest, assets, drive):
             files = []
             reason = None
             for asset in item["assets"]:
+                if set(asset) != {"variant", "file", "sha256", "alt"}:
+                    reason = "REQUIRE_SANITISED_ASSET_MANIFEST"
+                    break
                 source = (assets / asset["file"]).resolve()
                 if not source.is_relative_to(assets) or not source.is_file():
                     reason = "APPROVED_SOURCE_MISSING"
@@ -40,13 +44,14 @@ def export(evidence, manifest, assets, drive):
                 if hash_bytes(data) != asset["sha256"]:
                     reason = "SOURCE_HASH_MISMATCH"
                     break
-                with Image.open(source) as photo:
+                with Image.open(BytesIO(data)) as photo:
                     if (photo.format not in {"JPEG", "PNG", "WEBP"} or photo.width > 1500 or photo.height > 1500
                             or getattr(photo, "is_animated", False)
                             or set(photo.info) & {"exif", "xmp", "XML:com.adobe.xmp", "iptc", "photoshop", "comment"}
                             or getattr(photo, "text", {})):
                         reason = "REQUIRE_EXISTING_SANITISED_WEB_RESOLUTION_ASSET"
                         break
+                with Image.open(BytesIO(data)) as photo:
                     photo.verify()
                 relative = asset["file"]
                 if relative not in {source.relative_to(assets).as_posix(), str(source.relative_to(assets))}:
@@ -54,7 +59,7 @@ def export(evidence, manifest, assets, drive):
                     break
                 files.append((source.relative_to(assets), data))
             if reason:
-                pending.append({"listing_id": item["id"], "reason": reason})
+                pending.append({"listing_id": item["id"], "variant": asset["variant"], "reason": reason})
                 continue
             for name, data in files:
                 destination = promos / name
@@ -64,6 +69,7 @@ def export(evidence, manifest, assets, drive):
                         stream.write(data)
             fields = ("id", "title", "description", "category", "etsy_url", "quality", "fulfilment", "assets", "web_approval")
             entry = {key: item[key] for key in fields}
+            entry["web_approval"] = {key: entry["web_approval"][key] for key in ("at", "sha256")}
             if listing_digest(entry) != item["web_approval"]["sha256"]:
                 raise ValueError("Sanitised manifest changed an approved listing")
             approved.append(entry)
