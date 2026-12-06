@@ -1,0 +1,31 @@
+:root{color-scheme:light;--paper:#f9f6ef;--ink:#262e27;--accent:#354e40;--line:#d9d9cc;font:16px/1.6 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink)}
+a{color:inherit;text-underline-offset:.22em}
+a:focus-visible{outline:3px solid #8c582c;outline-offset:5px}
+.shell{width:min(100% - 3rem,72rem);margin-inline:auto}
+header,footer{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding-block:1.25rem}
+header{border-bottom:1px solid var(--line)}
+header a:first-child{font:1.55rem Georgia,serif;text-decoration:none}
+footer{border-top:1px solid var(--line);color:#46564b;margin-top:4rem;font-size:.9rem}
+.hero{padding:clamp(3rem,10vw,7rem) 0;border-bottom:1px solid var(--line)}
+h1,h2,h3{font-family:Georgia,serif;font-weight:400;line-height:1.12;margin:0}
+h1{font-size:clamp(2.7rem,8vw,6.8rem);letter-spacing:-.055em}
+h2{font-size:clamp(1.65rem,4vw,3rem);margin:2.5rem 0 1.4rem}
+h3{font-size:1.25rem;margin:.8rem 0}
+img{display:block;width:100%;height:auto;background:#ece6da}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:1.6rem}
+.card{max-width:25rem}
+.card a{display:block;text-decoration:none}
+.card a:hover h3{text-decoration:underline}
+.button{display:inline-block;background:var(--accent);color:white;padding:.75rem 1.15rem;text-decoration:none;font-weight:600}
+.button:hover{background:#26392f}
+.back{display:inline-block;margin:1.5rem 0}
+.product{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:clamp(1.5rem,5vw,4rem)}
+.photos{display:grid;grid-template-columns:1fr 1fr;gap:.8rem}
+.photos img:first-child{grid-column:1/-1}
+.details h1{font-size:clamp(2.4rem,5vw,4.6rem);overflow-wrap:anywhere}
+.details p{white-space:pre-line;max-width:42ch}
+.skip{position:absolute;transform:translateY(-150%);background:white;padding:.5rem}
+.skip:focus{transform:translateY(0)}
+@media(max-width:45rem){.shell{width:calc(100% - 2rem)}.product{display:flex;flex-direction:column-reverse}.grid{gap:1.25rem}.card{max-width:none}}
