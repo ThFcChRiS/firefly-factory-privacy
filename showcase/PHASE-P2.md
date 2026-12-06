@@ -31,3 +31,13 @@ If Pinterest refuses the provider hostname, use a dedicated subdomain of a domai
 4. Repeat the packaging command with `--verification-token <content-value>` and a new output filename such as `elowen-site-verify.zip`. Upload to the same Elowen project. Check the tag in the public homepage source, submit the exact root URL to Pinterest and select **Verify**. Confirm Pinterest reports it claimed by Elowen. Leave the RSS connection untouched.
 
 [Pinterest website claim instructions](https://help.pinterest.com/en/business/article/claim-your-website)
+
+## Owner-side Drive handover
+
+Run on the owner machine with an existing fresh readback and its approved product manifest. Prefer an intact completed Phase 33 export if its catalogue is still within 72 hours. Otherwise use the approved Firefly read-only catalogue mechanism and pass the resulting snapshot with `--catalogue`.
+
+```powershell
+python export_pinterest.py --phase33 "H:\path\to\completed-export" --manifest "H:\path\to\approved-products.json" --assets "H:\path\to\approved-web-assets"
+```
+
+The exporter creates a uniquely named run beneath `G:\My Drive\Firefly Factory\Cloud Handover\Pinterest`. It copies hash-matched existing web promotional files, excludes unknown and pending assets, and writes their listing IDs and blockers to a separate review file. It records exact approved copy, category, destination and image hashes in the clearance manifest. The catalogue file provides listing IDs and observed states. It verifies the mounted copy before writing `COMPLETE.json`. Wait for Drive synchronisation, then use **Share → Copy link** on the completed run folder and keep access limited to authorised reviewers. A mounted path alone does not provide the server-side sharing link.
