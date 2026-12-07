@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en-GB">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Elowen · Shop section review</title>
+<style>
+:root{font:1rem/1.5 system-ui,sans-serif;color:#2a231e;background:#f8f3ec}
+*{box-sizing:border-box}
+body{max-width:76rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
+h1,h2{font-family:Georgia,serif;line-height:1.15}
+.controls{display:flex;flex-wrap:wrap;gap:.65rem;align-items:center}
+button,select{font:inherit;padding:.55rem;min-height:44px;max-width:100%}
+button{background:#453226;color:#fff;border:1px solid #453226;border-radius:.3rem}
+button:disabled{opacity:.65}
+input[type=checkbox]{width:1.3rem;height:1.3rem;accent-color:#453226}
+label{display:flex;align-items:center;gap:.45rem;min-height:44px}
+#listings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr));gap:1rem}
+article{padding:1rem;background:#fffdfa;border:1px solid #dacdbf;border-radius:.6rem;min-width:0;overflow-wrap:anywhere}
+article img{width:100%;height:12rem;object-fit:contain;background:#f1e9df}
+section{margin-block:1rem}
+:focus-visible{outline:3px solid #93622f;outline-offset:2px}
+</style>
+<body>
+<header>
+<p>Elowen Digital Studios</p>
+<h1>Shop section review</h1>
+<p id="baseline"></p>
+<p id="retirement"></p>
+<div class="controls">
+<label>Show destination <select id="filter"></select></label>
+<button id="batch" disabled>Approve shown section</button>
+<a href="#finish">Go to confirmation</a>
+</div>
+<p id="progress" role="status"></p>
+</header>
+<main id="listings"></main>
+<section id="finish">
+<h2>Confirm the mapping</h2>
+<label><input type="checkbox" id="confirm" autocomplete="off" disabled>I approve the selected assignments for every listing in this audit.</label>
+<button id="save" disabled>Download owner decisions</button>
+</section>
+<template id="card"><article>
+<img loading="lazy" referrerpolicy="no-referrer">
+<h2></h2><p class="meta"></p><p class="reason"></p><p class="image"></p><p class="price"></p>
+<label>Destination <select></select></label>
+<label><input type="checkbox" autocomplete="off"> Approve this assignment</label>
+</article></template>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const packet = JSON.parse(document.getElementById("data").textContent);
+const audit = packet.audit;
+const filter = document.getElementById("filter");
+const batch = document.getElementById("batch");
+const confirmation = document.getElementById("confirm");
+const save = document.getElementById("save");
+const approved = new Set();
+const destinations = Object.entries(audit.destinations);
+document.getElementById("baseline").textContent =
+  `${audit.observed.active} active listings · ${audit.observed.uncategorised} without a section in this readback.`;
+document.getElementById("retirement").textContent = audit.retirement.map(section =>
+  `${section.name}: ${section.active_count} active listings. Confirm empty across all listing states before removal.`).join(" ");
+for (const [key, name] of [["", "All listings"], ["unresolved", "Needs a destination"], ...destinations]) {
+  filter.add(new Option(name, key));
+}
+const rows = audit.rows.map(row => {
+  const fragment = document.getElementById("card").content.cloneNode(true);
+  const element = fragment.querySelector("article");
+  const image = element.querySelector("img");
+  image.alt = row.title;
+  if (row.image) image.src = row.image; else image.hidden = true;
+  element.querySelector("h2").textContent = row.title;
+  const current = row.current ? (audit.sections[row.current] || "Unknown section " + row.current) : "Uncategorised";
+  element.querySelector(".meta").textContent = [row.id, current, row.collection, row.subject].filter(Boolean).join(" · ");
+  element.querySelector(".reason").textContent = row.reason;
+  element.querySelector(".image").textContent = row.image_findings.join(" · ");
+  element.querySelector(".price").textContent = [row.price, ...row.price_findings].filter(Boolean).join(" · ");
+  const select = element.querySelector("select");
+  for (const [key, name] of [["", "Choose a section"], ...destinations]) select.add(new Option(name, key));
+  select.value = row.proposed;
+  const check = element.querySelector("input");
+  check.checked = false;
+  select.addEventListener("change", () => { approved.delete(row.id); update(true); });
+  check.addEventListener("change", () => {
+    if (check.checked && select.value) approved.add(row.id); else approved.delete(row.id);
+    update(true);
+  });
+  document.getElementById("listings").append(fragment);
+  return {id: row.id, element, select, check};
+});
+function update(changed) {
+  if (changed) confirmation.checked = false;
+  for (const row of rows) {
+    row.element.hidden = filter.value === "unresolved" ? !!row.select.value :
+      !!filter.value && row.select.value !== filter.value;
+    row.check.checked = approved.has(row.id);
+    row.check.disabled = !row.select.value;
+  }
+  batch.disabled = !filter.value || filter.value === "unresolved" || !rows.some(row => !row.element.hidden);
+  document.getElementById("progress").textContent = `${approved.size} of ${rows.length} assignments approved.`;
+  confirmation.disabled = approved.size !== rows.length;
+  save.disabled = confirmation.disabled || !confirmation.checked;
+}
+filter.addEventListener("change", () => update(false));
+batch.addEventListener("click", () => {
+  for (const row of rows) if (row.select.value === filter.value) approved.add(row.id);
+  update(true);
+});
+confirmation.addEventListener("change", () => update(false));
+save.addEventListener("click", () => {
+  const decision = {audit_digest: packet.digest, confirmed: true, approved_at: new Date().toISOString(),
+    assignments: Object.fromEntries(rows.map(row => [row.id, row.select.value]))};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(decision, null, 2)], {type: "application/json"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "elowen-section-decisions.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+update(true);
+</script>
+</body>
+</html>
