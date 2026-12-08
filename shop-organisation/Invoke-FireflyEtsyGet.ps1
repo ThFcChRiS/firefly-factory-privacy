@@ -136,6 +136,9 @@ function RootVariable($Node) {
     if ($Node -is [System.Management.Automation.Language.IndexExpressionAst]) {
         return (RootVariable $Node.Target)
     }
+    if ($Node -is [System.Management.Automation.Language.MemberExpressionAst]) {
+        return (RootVariable $Node.Expression)
+    }
     if ($Node -is [System.Management.Automation.Language.VariableExpressionAst]) {
         $Node.VariablePath.UserPath -replace '^(script|local|global):',''
     }
@@ -327,11 +330,27 @@ try {
     # Select only top-level assignments that EtsyGet reads, plus their dependencies.
     # The acquisition loop and unrelated Christmas script body are never executed.
     $localNames = @($paramNames) + @($definition.FindAll({
-        param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst]
+        param($x)
+        $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $x.Operator -eq 'Equals' -and
+            $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            ($x.Left.VariablePath.IsUnqualified -or $x.Left.VariablePath.IsLocal)
     }, $true) | ForEach-Object { RootVariable $_.Left })
+    # An index or member assignment reads its parent object and does not initialise it.
     $needed = @($definition.FindAll({
         param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst]
     }, $true) | ForEach-Object { RootVariable $_ } | Where-Object { $_ -and $_ -notin $localNames })
+    $headerNames = @($definition.FindAll({
+        param($x)
+        $x -is [System.Management.Automation.Language.CommandAst] -and
+            $x.GetCommandName() -in @('Invoke-RestMethod','Invoke-WebRequest')
+    }, $true) | ForEach-Object {
+        $argument = Get-NamedArgument $_ @('Headers')
+        if ($argument -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            RootVariable $argument
+        }
+    } | Where-Object { $_ -in $needed } | Select-Object -Unique)
+    if ('etsyHeaders' -in $needed) { $headerNames = @($headerNames + 'etsyHeaders' | Select-Object -Unique) }
     $firstCall = if ($calls.Count) { ($calls | Select-Object -First 1).Extent.StartOffset } else { 0 }
     $bootstrap = if ($env:FIREFLY_ETSY_BOOTSTRAP) {
         (Read-SourceAst $env:FIREFLY_ETSY_BOOTSTRAP).EndBlock.Statements
@@ -354,6 +373,25 @@ try {
         }, $true) | ForEach-Object { RootVariable $_ })
     }
 
+    $setupNames = @($selected | Where-Object {
+        $_.Operator -eq 'Equals' -and $_.Left -is [System.Management.Automation.Language.VariableExpressionAst]
+    } | ForEach-Object { RootVariable $_.Left })
+    $automatic = @('_','PSItem','null','true','false','Error','PSBoundParameters','args','input',
+        'MyInvocation','PSScriptRoot','PSCommandPath','PWD','HOME','PSHOME','PID','PSVersionTable',
+        'ErrorActionPreference','ProgressPreference','VerbosePreference','WarningPreference',
+        'DebugPreference','InformationPreference','LASTEXITCODE','PSUICulture','PSCulture','foreach')
+    $external = @($needed | Where-Object { $_ -and $_ -notin $automatic } | Sort-Object -Unique)
+    $dependencyIssues = @()
+    foreach ($name in $external) {
+        if ($name -match '^env:([A-Za-z_][A-Za-z0-9_]*)$') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Matches[1]))) {
+                $dependencyIssues += "Missing environment dependency: $name"
+            }
+        } elseif ($name -notin $setupNames) {
+            $dependencyIssues += "No original setup assignment found for dependency: $name"
+        }
+    }
+    $issues += $dependencyIssues
     if ($issues.Count) {
         foreach ($issue in ($issues | Select-Object -Unique)) { [Console]::Error.WriteLine($issue) }
         throw 'Blocked local EtsyGet preflight; no provider calls or credential writes were made.'
@@ -367,8 +405,26 @@ try {
         $PSCommandPath = $statement.Extent.File
         if (-not $PSCommandPath) { $PSCommandPath = $bootstrapPath }
         $PSScriptRoot = Split-Path -Parent $PSCommandPath
-        $null = . ([scriptblock]::Create($statement.Extent.Text))
+        try {
+            $null = . ([scriptblock]::Create($statement.Extent.Text)) 3>$null 4>$null 5>$null 6>$null
+        } catch {
+            $dependencyIssues += "Setup failed at source line $($statement.Extent.StartLineNumber) ($($_.Exception.GetType().Name))."
+        }
     }
+    foreach ($name in ($external | Where-Object { $_ -in $setupNames })) {
+        $entry = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
+        if (-not $entry -or $null -eq $entry.Value -or
+            ($entry.Value -is [string] -and [string]::IsNullOrWhiteSpace($entry.Value))) {
+            $dependencyIssues += "External dependency is empty: $name"
+        } elseif ($name -in $headerNames -and $entry.Value -isnot [hashtable]) {
+            $dependencyIssues += "External header dependency must be a hashtable: $name"
+        }
+    }
+    if ($dependencyIssues.Count) {
+        foreach ($issue in ($dependencyIssues | Select-Object -Unique)) { [Console]::Error.WriteLine($issue) }
+        throw 'Blocked EtsyGet setup; no provider calls or credential writes were made.'
+    }
+    [Console]::Error.WriteLine("Validated $($external.Count) external dependencies, including $($headerNames.Count) header hashtables; contents withheld.")
     $null = . ([scriptblock]::Create($definition.Extent.Text))
     [Console]::Error.WriteLine("Loaded EtsyGet and $($selected.Count) read-only setup assignments. No audit script was executed.")
     [Console]::Out.WriteLine('{"ready":true}')
