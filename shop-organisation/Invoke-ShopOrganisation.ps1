@@ -5,7 +5,7 @@ $env:ETSY_PRODUCTION = 'HOLD'
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $work = Join-Path $env:LOCALAPPDATA ('Firefly-Shop-Audit\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 $null = New-Item -ItemType Directory -Force -Path $work
-$log = Join-Path $work 'transcript.txt'
+$log = if ($env:FIREFLY_BOOTSTRAP_TRANSCRIPT) { $env:FIREFLY_BOOTSTRAP_TRANSCRIPT } else { Join-Path $work 'transcript.txt' }
 
 function Report([string]$Message) {
     Write-Host ('[{0:hh\:mm\:ss}] {1}' -f $clock.Elapsed, $Message)
@@ -39,7 +39,7 @@ function Run-AuditStep([string]$Name, [string]$Executable, [string[]]$CommandArg
     }
 }
 
-Start-Transcript -LiteralPath $log | Out-Null
+Start-Transcript -LiteralPath $log -Append | Out-Null
 try {
     $python = (Get-Command python.exe -ErrorAction Stop).Source
     $probe = & $python -c "import importlib.util, sys; from zoneinfo import available_timezones; print('ready' if sys.version_info >= (3, 10) and importlib.util.find_spec('PIL') and 'Europe/London' in available_timezones() else 'missing')"
@@ -49,7 +49,14 @@ try {
         $python = Join-Path $work 'venv\Scripts\python.exe'
         Run-AuditStep 'Install the existing showcase dependencies' $python @('-m','pip','--disable-pip-version-check','--no-input','install','Pillow','tzdata')
     }
-    if ($env:FIREFLY_SECTION_DECISIONS) {
+    if ($env:FIREFLY_LOCAL_INTEGRATION -eq '1') {
+        $inputs = Join-Path $work 'inputs'
+        $acquire = @('-u',(Join-Path $PSScriptRoot 'local_integration.py'),
+            '--firefly-root',(Get-Location).Path,'--output',$inputs)
+        if ($env:FIREFLY_READ_ADAPTER) { $acquire += @('--adapter',$env:FIREFLY_READ_ADAPTER) }
+        Run-AuditStep 'Acquire and enrich the current read-only Etsy catalogue' $python $acquire
+    }
+    if ($env:FIREFLY_SECTION_DECISIONS -and $env:FIREFLY_LOCAL_INTEGRATION -ne '1') {
         $audit = $env:FIREFLY_SECTION_AUDIT
         if (-not $audit) { throw 'Set FIREFLY_SECTION_AUDIT to the matching audit.json.' }
         $checklist = Join-Path $work 'manual-bulk-edit.csv'
@@ -59,8 +66,10 @@ try {
         )
         Report "Checklist: $checklist"
     } else {
-        $catalogue = $env:FIREFLY_CATALOGUE
-        if (-not $catalogue) {
+        $catalogue = if ($env:FIREFLY_LOCAL_INTEGRATION -eq '1') {
+            Join-Path $inputs 'catalogue.json'
+        } else { $env:FIREFLY_CATALOGUE }
+        if (-not $catalogue -and $env:FIREFLY_LOCAL_INTEGRATION -ne '1') {
             $drive = 'G:\My Drive\Firefly Factory\Cloud Handover\Pinterest'
             $candidate = Get-ChildItem -LiteralPath $drive -Directory -ErrorAction SilentlyContinue |
                 Where-Object {
@@ -72,6 +81,10 @@ try {
         if (-not $catalogue) { $catalogue = Read-Host 'Path to the verified catalogue or completed Firefly export' }
         $details = $env:FIREFLY_LISTING_DETAILS
         $adapter = $env:FIREFLY_READ_ADAPTER
+        if ($env:FIREFLY_LOCAL_INTEGRATION -eq '1') {
+            $details = Join-Path $inputs 'listing-details.json'
+            $adapter = $null
+        }
         if (-not $details -and -not $adapter) { $details = Read-Host 'Path to the existing Firefly read-only listing-detail JSON' }
         if ([bool]$details -eq [bool]$adapter) { throw 'Provide exactly one listing-detail JSON or existing Firefly read adapter.' }
         $review = Join-Path $work 'owner-review'
@@ -82,6 +95,15 @@ try {
         Run-AuditStep 'Build the private 148-listing owner audit' $python $auditArguments
         Report "Owner approval gate. Open $(Join-Path $review 'index.html') in a browser."
         Report "Mapping and commercial findings: $(Join-Path $review 'proposed-mapping.csv')"
+        if ($env:FIREFLY_LOCAL_INTEGRATION -eq '1') {
+            try {
+                . (Join-Path $PSScriptRoot 'Publish-PrivateReview.ps1')
+                Publish-PrivateReview $python (Join-Path $review 'index.html') $work
+            } catch {
+                Report "Local gallery is complete. Phone access could not be verified: $($_.Exception.Message)"
+                throw
+            }
+        }
     }
 } catch {
     Report $_.Exception.Message
