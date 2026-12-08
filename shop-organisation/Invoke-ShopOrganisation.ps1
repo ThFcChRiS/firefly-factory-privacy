@@ -52,8 +52,8 @@ try {
     if ($env:FIREFLY_LOCAL_INTEGRATION -eq '1') {
         $inputs = Join-Path $work 'inputs'
         $acquire = @('-u',(Join-Path $PSScriptRoot 'local_integration.py'),
-            '--firefly-root',(Get-Location).Path,'--output',$inputs)
-        if ($env:FIREFLY_READ_ADAPTER) { $acquire += @('--adapter',$env:FIREFLY_READ_ADAPTER) }
+            '--firefly-root',(Get-Location).Path,'--output',$inputs,
+            '--powershell',(Join-Path $PSHOME 'powershell.exe'))
         Run-AuditStep 'Acquire and enrich the current read-only Etsy catalogue' $python $acquire
     }
     if ($env:FIREFLY_SECTION_DECISIONS -and $env:FIREFLY_LOCAL_INTEGRATION -ne '1') {

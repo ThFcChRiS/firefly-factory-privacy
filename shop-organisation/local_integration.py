@@ -1,15 +1,14 @@
 """Read the shop through the owner's existing Firefly GET adapter and build the audit inputs."""
 import argparse
-import ast
+from contextlib import contextmanager
 from collections import defaultdict
 from datetime import datetime, timezone
-from importlib import import_module
+import json
 from pathlib import Path
 import subprocess
-import sys
 from urllib.parse import urlencode
 
-from audit import SHOP, TARGET, json_write, load_adapter, read
+from audit import SHOP, TARGET, json_write, read
 from read_etsy import read_audit
 
 BASELINE = "batches/pinterest-p2-20261206/fresh-catalogue.json"
@@ -53,39 +52,41 @@ def historical_metadata(root):
             for identity, fields in gathered.items()}
 
 
-def find_get(root, adapter):
-    sys.path.insert(0, str(root))
-    if adapter:
-        module = load_adapter(adapter)
-        if not callable(getattr(module, "etsy_get", None)):
-            raise ValueError("The existing local Firefly adapter must export etsy_get(path)")
-        return module.etsy_get
+@contextmanager
+def read_bridge(root, powershell):
+    script = Path(__file__).with_name("Invoke-FireflyEtsyGet.ps1")
+    argv = [powershell, "-NoProfile", "-NonInteractive", "-File", str(script),
+            "-FireflyRoot", str(root)]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8", bufsize=1) as process:
+        def receive():
+            line = process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"The local EtsyGet bridge stopped (exit {process.wait()}). See its diagnostic above.")
+            try:
+                return json.loads(line)
+            except ValueError:
+                raise RuntimeError("Unexpected output from the local EtsyGet bridge; payload withheld.") from None
 
-    result = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", "factory", "tools", "scripts"])
-    candidates = []
-    for name in result.decode().split("\0"):
-        if not name.endswith(".py"):
-            continue
-        path = root / name
-        if not path.is_file():
-            continue
+        def get(path):
+            process.stdin.write(path + "\n")
+            process.stdin.flush()
+            reply = receive()
+            if not isinstance(reply.get("result"), dict):
+                raise RuntimeError("The local EtsyGet bridge did not return a JSON object")
+            return reply["result"]
+
         try:
-            nodes = ast.parse(path.read_bytes()).body
-        except SyntaxError:
-            continue
-        if any(isinstance(n, ast.FunctionDef) and n.name == "etsy_get" and
-               len(n.args.posonlyargs + n.args.args) - len(n.args.defaults) == 1 and
-               not any(value is None for value in n.args.kw_defaults) for n in nodes):
-            candidates.append(path)
-    if len(candidates) != 1:
-        found = ", ".join(str(p.relative_to(root)) for p in candidates) or "none"
-        raise ValueError(f"Could not uniquely identify an existing Firefly etsy_get(path) adapter (found: {found}). "
-                         "Set FIREFLY_READ_ADAPTER to the existing December 6 client module or its GET wrapper. "
-                         "No credentials or provider calls were attempted.")
-    path, = candidates
-    print(f"Reusing existing Firefly GET client: {path.relative_to(root)}", flush=True)
-    dotted = ".".join(path.relative_to(root).with_suffix("").parts)
-    return import_module(dotted).etsy_get
+            if receive() != {"ready": True}:
+                raise RuntimeError("The local EtsyGet bridge did not report readiness")
+            yield get
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def acquire(root, get):
@@ -158,11 +159,12 @@ def acquire(root, get):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firefly-root", type=Path, required=True)
-    parser.add_argument("--adapter", type=Path)
+    parser.add_argument("--powershell", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = args.firefly_root.resolve()
-    catalogue, details = acquire(root, find_get(root, args.adapter))
+    with read_bridge(root, args.powershell) as get:
+        catalogue, details = acquire(root, get)
     args.output.mkdir(parents=True, exist_ok=True)
     json_write(args.output / "catalogue.json", catalogue)
     json_write(args.output / "listing-details.json", details)
