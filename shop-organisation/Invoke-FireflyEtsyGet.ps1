@@ -90,16 +90,24 @@ function Get-OAuthShapeIssues($Definition) {
     }
 }
 
-function Get-CompatibilityIssues($Node, [switch]$OAuthFunction) {
+function Get-CompatibilityIssues($Node, [switch]$OAuthFunction, [switch]$NativeSetup) {
     $allowed = @('Join-Path','Split-Path','Resolve-Path','Test-Path','Get-Item','Get-Content',
         'ConvertFrom-Json','ConvertTo-Json','Import-Clixml','ConvertTo-SecureString','ConvertFrom-SecureString',
-        'Start-Sleep','Get-Date','Write-Output','Write-Verbose','Write-Warning','Write-Debug','Write-Host','Out-Null',
-        'Invoke-RestMethod','Invoke-WebRequest')
-    if ($OAuthFunction) { $allowed += @('Add-Member','Set-Content') }
+        'Start-Sleep','Get-Date','Write-Output','Write-Verbose','Write-Warning','Write-Debug','Write-Host','Out-Null')
+    if ($OAuthFunction) { $allowed += @('Invoke-RestMethod','Invoke-WebRequest','Add-Member','Set-Content') }
+    if ($NativeSetup) {
+        $allowed += @('Confirm-NativeEtsyImport','Get-Variable','Get-ChildItem','Select-Object','Where-Object','ForEach-Object')
+    }
     $methods = @('Trim','TrimStart','TrimEnd','StartsWith','EndsWith','Contains','ContainsKey','Replace',
         'ToString','ToLowerInvariant','ToUpperInvariant','ReadAllText','ReadAllBytes','GetEnvironmentVariable',
         'EscapeDataString','UnescapeDataString','FromBase64String','GetString','GetBytes','Min','Max','Pow',
         'SecureStringToBSTR','PtrToStringBSTR','ZeroFreeBSTR')
+    if ($NativeSetup) { $methods += @('Create','Match','Matches','Substring','IndexOf','Split','Join','IsNullOrWhiteSpace','IsNullOrEmpty') }
+    $types = @('IO.File','System.IO.File','Environment','System.Environment',
+        'Uri','System.Uri','Convert','System.Convert','Math','System.Math',
+        'Text.Encoding','System.Text.Encoding','Runtime.InteropServices.Marshal',
+        'System.Runtime.InteropServices.Marshal')
+    if ($NativeSetup) { $types += @('scriptblock','regex','System.Text.RegularExpressions.Regex','string','System.String','array','System.Array') }
     foreach ($part in $Node.FindAll({
         param($x)
         $x -is [System.Management.Automation.Language.CommandAst] -or
@@ -113,15 +121,15 @@ function Get-CompatibilityIssues($Node, [switch]$OAuthFunction) {
         }
         if ($part -is [System.Management.Automation.Language.CommandAst]) {
             $name = $part.GetCommandName()
-            if ($part.InvocationOperator -ne 'Unknown' -or $name -notin $allowed) {
+            $validatedImport = $NativeSetup -and $part.InvocationOperator -eq 'Dot' -and
+                $part.CommandElements.Count -eq 1 -and
+                $part.CommandElements[0].Extent.Text -match '^\(Confirm-NativeEtsyImport '
+            if (-not $validatedImport -and ($part.InvocationOperator -ne 'Unknown' -or $name -notin $allowed)) {
                 "Unsupported command in the local GET bootstrap or function at source line $line."
             }
         }
         if ($part -is [System.Management.Automation.Language.TypeExpressionAst] -and
-            $part.TypeName.FullName -notin @('IO.File','System.IO.File','Environment','System.Environment',
-                'Uri','System.Uri','Convert','System.Convert','Math','System.Math',
-                'Text.Encoding','System.Text.Encoding','Runtime.InteropServices.Marshal',
-                'System.Runtime.InteropServices.Marshal')) {
+            $part.TypeName.FullName -notin $types) {
             "Unsupported static type in the local GET bridge at source line $line."
         }
         if ($part -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
@@ -132,16 +140,64 @@ function Get-CompatibilityIssues($Node, [switch]$OAuthFunction) {
     }
 }
 
-function RootVariable($Node) {
-    if ($Node -is [System.Management.Automation.Language.IndexExpressionAst]) {
-        return (RootVariable $Node.Target)
+function Confirm-NativeEtsyImport([Parameter(Mandatory)][object]$Command) {
+    if ($Command -isnot [string] -and $Command -isnot [scriptblock]) {
+        throw 'Blocked native import: expected only the original EtsyGet function.'
     }
-    if ($Node -is [System.Management.Automation.Language.MemberExpressionAst]) {
-        return (RootVariable $Node.Expression)
+    $candidate = [scriptblock]::Create([string]$Command)
+    $statements = @($candidate.Ast.EndBlock.Statements)
+    if (-not $statements.Count -or $candidate.Ast.ParamBlock -or $candidate.Ast.BeginBlock -or
+        $candidate.Ast.ProcessBlock -or $candidate.Ast.UsingStatements.Count) {
+        throw 'Blocked native import: expected only the original EtsyGet setup and function.'
     }
-    if ($Node -is [System.Management.Automation.Language.VariableExpressionAst]) {
-        $Node.VariablePath.UserPath -replace '^(script|local|global):',''
+    $function = $statements[-1]
+    if ($function -isnot [System.Management.Automation.Language.FunctionDefinitionAst] -or
+        $function.Name -cne 'EtsyGet' -or
+        ($function.Extent.Text -replace '\r\n', "`n").Trim() -cne $script:fireflyNativeDefinition) {
+        throw 'Blocked native import: it must end with the verified Christmas EtsyGet function.'
     }
+    for ($i = 0; $i -lt $statements.Count - 1; $i++) {
+        $setupStatement = $statements[$i]
+        if ($setupStatement -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or
+            ($setupStatement.Extent.Text -replace '\r\n', "`n").Trim() -cnotin $script:fireflyOriginalSetup -or
+            @(Get-CompatibilityIssues $setupStatement -NativeSetup).Count) {
+            throw 'Blocked native import: setup must be a read-only assignment from the original source.'
+        }
+    }
+    $candidate
+}
+
+function Get-NativeSetup($Acquisition, $FirstCall) {
+    # Use the proven launcher's setup as written. AST marks only the stop point
+    # and guards the original loader. It does not infer variables or scope.
+    $networkStatement = $Acquisition.EndBlock.Statements | Where-Object {
+        $_.Extent.StartOffset -le $FirstCall.Extent.StartOffset -and
+        $_.Extent.EndOffset -ge $FirstCall.Extent.EndOffset
+    } | Select-Object -First 1
+    if (-not $networkStatement) { throw 'Blocked native acquisition: cannot isolate its first EtsyGet statement.' }
+
+    $prefix = $Acquisition.Extent.Text.Substring(0, $networkStatement.Extent.StartOffset)
+    $setup = [scriptblock]::Create($prefix)
+    $imports = @($setup.Ast.FindAll({
+        param($x)
+        $x -is [System.Management.Automation.Language.CommandAst] -and
+            ($x.InvocationOperator -eq 'Dot' -or $x.GetCommandName() -eq 'Invoke-Expression')
+    }, $true) | Sort-Object { $_.Extent.StartOffset } -Descending)
+    foreach ($command in $imports) {
+        if ($command.InvocationOperator -eq 'Dot' -and $command.CommandElements.Count -ne 1) {
+            throw 'Blocked native acquisition: unexpected dot-source arguments.'
+        }
+        $argument = if ($command.InvocationOperator -eq 'Dot') {
+            $command.CommandElements[0].Extent.Text
+        } else {
+            $command.Extent.Text.Substring($command.CommandElements[0].Extent.Text.Length).Trim()
+        }
+        if (-not $argument) { throw 'Blocked native acquisition: empty import expression.' }
+        $prefix = $prefix.Remove($command.Extent.StartOffset,
+            $command.Extent.EndOffset - $command.Extent.StartOffset).Insert(
+                $command.Extent.StartOffset, ". (Confirm-NativeEtsyImport $argument)")
+    }
+    [scriptblock]::Create($prefix)
 }
 
 function Get-LocalFailureClass([string]$Message) {
@@ -327,114 +383,48 @@ try {
         $issues += 'The locally inspected EtsyGet signature or route style is unsupported.'
     }
 
-    # Select only top-level assignments that EtsyGet reads, plus their dependencies.
-    # The acquisition loop and unrelated Christmas script body are never executed.
-    $localNames = @($paramNames) + @($definition.FindAll({
-        param($x)
-        $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-            $x.Operator -eq 'Equals' -and
-            $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            ($x.Left.VariablePath.IsUnqualified -or $x.Left.VariablePath.IsLocal)
-    }, $true) | ForEach-Object { RootVariable $_.Left })
-    # An index or member assignment reads its parent object and does not initialise it.
-    $needed = @($definition.FindAll({
-        param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst]
-    }, $true) | ForEach-Object { RootVariable $_ } | Where-Object { $_ -and $_ -notin $localNames })
-    $headerNames = @($definition.FindAll({
-        param($x)
-        $x -is [System.Management.Automation.Language.CommandAst] -and
-            $x.GetCommandName() -in @('Invoke-RestMethod','Invoke-WebRequest')
-    }, $true) | ForEach-Object {
-        $argument = Get-NamedArgument $_ @('Headers')
-        if ($argument -is [System.Management.Automation.Language.VariableExpressionAst]) {
-            RootVariable $argument
-        }
-    } | Where-Object { $_ -in $needed } | Select-Object -Unique)
-    if ('etsyHeaders' -in $needed) { $headerNames = @($headerNames + 'etsyHeaders' | Select-Object -Unique) }
-    $firstCall = if ($calls.Count) { ($calls | Select-Object -First 1).Extent.StartOffset } else { 0 }
-    $bootstrap = if ($env:FIREFLY_ETSY_BOOTSTRAP) {
-        (Read-SourceAst $env:FIREFLY_ETSY_BOOTSTRAP).EndBlock.Statements
-    } else {
-        @($original.EndBlock.Statements | Where-Object { $_.Extent.EndOffset -le $definition.Extent.StartOffset }) +
-            @($active.EndBlock.Statements | Where-Object { $_.Extent.EndOffset -le $firstCall })
-    }
-    $assignments = @($bootstrap | Where-Object {
-        $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and (RootVariable $_.Left)
-    })
-    $selected = @()
-    for ($i = $assignments.Count - 1; $i -ge 0; $i--) {
-        $statement = $assignments[$i]
-        $name = RootVariable $statement.Left
-        if ($name -notin $needed) { continue }
-        $issues += @(Get-CompatibilityIssues $statement)
-        $selected = @($statement) + $selected
-        $needed += @($statement.Right.FindAll({
-            param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst]
-        }, $true) | ForEach-Object { RootVariable $_ })
-    }
-
-    $setupNames = @($selected | Where-Object {
-        $_.Operator -eq 'Equals' -and $_.Left -is [System.Management.Automation.Language.VariableExpressionAst]
-    } | ForEach-Object { RootVariable $_.Left })
-    $automatic = @('_','PSItem','null','true','false','Error','PSBoundParameters','args','input',
-        'MyInvocation','PSScriptRoot','PSCommandPath','PWD','HOME','PSHOME','PID','PSVersionTable',
-        'ErrorActionPreference','ProgressPreference','VerbosePreference','WarningPreference',
-        'DebugPreference','InformationPreference','LASTEXITCODE','PSUICulture','PSCulture','foreach')
-    $external = @($needed | Where-Object { $_ -and $_ -notin $automatic } | Sort-Object -Unique)
-    $dependencyIssues = @()
-    foreach ($name in $external) {
-        if ($name -match '^env:([A-Za-z_][A-Za-z0-9_]*)$') {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Matches[1]))) {
-                $dependencyIssues += "Missing environment dependency: $name"
-            }
-        } elseif ($name -notin $setupNames) {
-            $dependencyIssues += "No original setup assignment found for dependency: $name"
+    if (-not $calls.Count) { throw 'Blocked native acquisition: no direct EtsyGet call found in read_active.ps1.' }
+    $script:fireflyNativeDefinition = ($definition.Extent.Text -replace '\r\n', "`n").Trim()
+    $script:fireflyOriginalSetup = @($original.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $_.Extent.EndOffset -le $definition.Extent.StartOffset
+    } | ForEach-Object { ($_.Extent.Text -replace '\r\n', "`n").Trim() })
+    $setup = Get-NativeSetup $active ($calls | Select-Object -First 1)
+    $issues += @(Get-CompatibilityIssues $setup.Ast -NativeSetup)
+    foreach ($inline in $setup.Ast.FindAll({
+        param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    }, $true)) {
+        if ($inline.Name -cne 'EtsyGet' -or ($inline.Extent.Text -replace '\r\n', "`n").Trim() -cne $script:fireflyNativeDefinition) {
+            $issues += "Unexpected function in native setup at line $($inline.Extent.StartLineNumber)."
         }
     }
-    $issues += $dependencyIssues
     if ($issues.Count) {
         foreach ($issue in ($issues | Select-Object -Unique)) { [Console]::Error.WriteLine($issue) }
         throw 'Blocked local EtsyGet preflight; no provider calls or credential writes were made.'
     }
-    [Console]::Error.WriteLine('Validated the entire EtsyGet function and selected setup assignments. Runtime guards verify GET destinations, the OAuth token endpoint and the existing credential file.')
+    [Console]::Error.WriteLine('Validated the native December 6 setup and original EtsyGet boundary. The catalogue loop and export tail will not run.')
     if ($InspectOnly) { exit 0 }
 
-    # Preserve script-relative paths used by the reviewed bootstrap assignments.
-    if ($env:FIREFLY_ETSY_BOOTSTRAP) { $bootstrapPath = $env:FIREFLY_ETSY_BOOTSTRAP } else { $bootstrapPath = $activePath }
-    foreach ($statement in $selected) {
-        $PSCommandPath = $statement.Extent.File
-        if (-not $PSCommandPath) { $PSCommandPath = $bootstrapPath }
-        $PSScriptRoot = Split-Path -Parent $PSCommandPath
-        try {
-            $null = . ([scriptblock]::Create($statement.Extent.Text)) 3>$null 4>$null 5>$null 6>$null
-        } catch {
-            $dependencyIssues += "Setup failed at source line $($statement.Extent.StartLineNumber) ($($_.Exception.GetType().Name))."
-        }
+    $PSScriptRoot = Split-Path -Parent $activePath
+    $PSCommandPath = $activePath
+    $script:fireflyNativeRoute = @{ style=$style; origin=$apiOrigin; parameter=$paramNames[0]; line=$definition.Extent.StartLineNumber }
+    $null = . $setup 3>$null 4>$null 5>$null 6>$null
+    $loaded = Get-Command -Name EtsyGet -CommandType Function -ErrorAction Stop
+    if (($loaded.ScriptBlock.Ast.Extent.Text -replace '\r\n', "`n").Trim() -cne $script:fireflyNativeDefinition) {
+        throw 'Blocked native acquisition: setup did not load the verified EtsyGet function.'
     }
-    foreach ($name in ($external | Where-Object { $_ -in $setupNames })) {
-        $entry = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
-        if (-not $entry -or $null -eq $entry.Value -or
-            ($entry.Value -is [string] -and [string]::IsNullOrWhiteSpace($entry.Value))) {
-            $dependencyIssues += "External dependency is empty: $name"
-        } elseif ($name -in $headerNames -and $entry.Value -isnot [hashtable]) {
-            $dependencyIssues += "External header dependency must be a hashtable: $name"
-        }
-    }
-    if ($dependencyIssues.Count) {
-        foreach ($issue in ($dependencyIssues | Select-Object -Unique)) { [Console]::Error.WriteLine($issue) }
-        throw 'Blocked EtsyGet setup; no provider calls or credential writes were made.'
-    }
-    [Console]::Error.WriteLine("Validated $($external.Count) external dependencies, including $($headerNames.Count) header hashtables; contents withheld.")
-    $null = . ([scriptblock]::Create($definition.Extent.Text))
-    [Console]::Error.WriteLine("Loaded EtsyGet and $($selected.Count) read-only setup assignments. No audit script was executed.")
+    $ErrorActionPreference = 'Stop'
+    $env:ETSY_PRODUCTION = 'HOLD'
+    $env:PINTEREST_PRODUCTION = 'HOLD'
+    [Console]::Error.WriteLine('Reused the December 6 native setup. Ready for the first guarded Etsy GET.')
     [Console]::Out.WriteLine('{"ready":true}')
 
     while ($null -ne ($request = [Console]::ReadLine())) {
         if ($request -notmatch '^/v3/application/(?:shops/67777227/(?:sections|listings/active\?limit=100&offset=[0-9]{1,3})|listings/[1-9][0-9]*(?:/images|/inventory)?)$') {
             throw 'Blocked a request outside the shop audit GET routes.'
         }
-        $route = switch ($style) {
-            'full' { "$apiOrigin$request" }
+        $route = switch ($script:fireflyNativeRoute.style) {
+            'full' { "$($script:fireflyNativeRoute.origin)$request" }
             'relative' { $request.Substring('/v3/application'.Length) }
             default { $request }
         }
@@ -444,7 +434,7 @@ try {
         $script:etsyObservedUri = $null
         try {
             $nativeArgument = @{}
-            $nativeArgument[$paramNames[0]] = $route
+            $nativeArgument[$script:fireflyNativeRoute.parameter] = $route
             $reply = EtsyGet @nativeArgument 3>$null 4>$null 5>$null 6>$null
             $script:etsyPhase = 'decode-resource-response'
             if ($reply -is [Microsoft.PowerShell.Commands.WebResponseObject]) { $reply = $reply.Content }
@@ -452,7 +442,7 @@ try {
             if ($null -eq $reply -or $reply -is [array]) { throw 'Expected one JSON object.' }
             [Console]::Out.WriteLine((ConvertTo-Json -InputObject @{result=$reply} -Depth 60 -Compress))
         } catch {
-            Write-EtsyFailure $_ $request $style $definition.Extent.StartLineNumber
+            Write-EtsyFailure $_ $request $script:fireflyNativeRoute.style $script:fireflyNativeRoute.line
             exit 3
         }
     }
