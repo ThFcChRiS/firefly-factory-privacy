@@ -34,6 +34,7 @@ function Get-Content {
         Microsoft.PowerShell.Management\Get-Content @PSBoundParameters
         return
     }
+    $script:etsyPhase = 'read-existing-credential'
     $file = Get-EtsyStoreFile $(if ($LiteralPath) { $LiteralPath } else { $Path })
     if ($script:authFile -and $file.FullName -ine $script:authFile) {
         throw 'The GET function attempted to use another credential file.'
@@ -123,6 +124,7 @@ function Set-Content {
         [switch]$NoNewline, [switch]$Force
     )
     process {
+        $script:etsyPhase = 'persist-refreshed-credential'
         if (-not $script:authFile -or -not $script:authAccessToken) {
             throw 'Credential persistence requires a verified refresh in this request.'
         }

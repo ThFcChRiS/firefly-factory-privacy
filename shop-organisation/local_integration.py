@@ -2,13 +2,15 @@
 import argparse
 from contextlib import contextmanager
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 
-from audit import SHOP, TARGET, json_write, read
+from audit import SHOP, TARGET, canonical_hash, fresh_catalogue, json_write, read, timestamp
 from read_etsy import read_audit
 
 BASELINE = "batches/pinterest-p2-20261206/fresh-catalogue.json"
@@ -110,12 +112,18 @@ def acquire(root, get):
         return cache[path]
 
     rows, total, offset = [], None, 0
+    print("Verifying one live active-catalogue GET through the original Windows EtsyGet.", flush=True)
     while total is None or offset < total:
         response = guarded(active_path + "?" + urlencode({"limit": 100, "offset": offset}))
         page = response["results"]
         count = response["count"]
         if type(count) is not int or count != TARGET or (total is not None and count != total) or not page:
             raise ValueError("Active listing count differs from the required 148 or pagination is incomplete")
+        if offset == 0:
+            if (len(page) != min(100, count) or any(row.get("shop_id") != SHOP or row.get("state") != "active" for row in page)
+                    or len({str(row["listing_id"]) for row in page}) != len(page)):
+                raise ValueError("Initial live catalogue GET failed shop, listing or pagination verification")
+            print(f"First live catalogue GET verified: {len(page)} rows of {count}. Continuing acquisition.", flush=True)
         total = count
         rows.extend(page)
         offset += len(page)
@@ -156,15 +164,64 @@ def acquire(root, get):
             "listings": [{"listing_id": i, "state": "active"} for i in ids]}, details
 
 
+def checkpoint_identity(root):
+    paths = (BASELINE, *HISTORY)
+    return canonical_hash({"root": str(root), "shop": SHOP, "sources": {
+        name: sha256((root / name).read_bytes()).hexdigest() if (root / name).is_file() else None
+        for name in paths
+    }})
+
+
+def read_checkpoint(path, identity, now):
+    try:
+        wrapper = read(path)
+        data = wrapper["data"]
+        if wrapper["digest"] != canonical_hash(data) or data["schema"] != 1 or data["identity"] != identity:
+            return None
+        catalogue, details = data["catalogue"], data["details"]
+        rows = fresh_catalogue(catalogue, now)
+        listing_rows = details["listings"]
+        if (details["shop_id"] != SHOP or not timedelta(0) <= now - timestamp(details["checked_at_utc"]) <= timedelta(days=3)
+                or len(rows) != TARGET or len(listing_rows) != TARGET
+                or set(rows) != {str(row["listing_id"]) for row in listing_rows}
+                or not all(row["state"] == "active" for row in rows.values())
+                or not all(row["state"] == "active" for row in listing_rows)):
+            return None
+        return catalogue, details
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def write_checkpoint(path, identity, catalogue, details):
+    data = {"schema": 1, "identity": identity, "catalogue": catalogue, "details": details}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        json_write(temporary, {"data": data, "digest": canonical_hash(data)})
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firefly-root", type=Path, required=True)
     parser.add_argument("--powershell", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
     args = parser.parse_args()
     root = args.firefly_root.resolve()
-    with read_bridge(root, args.powershell) as get:
-        catalogue, details = acquire(root, get)
+    identity = checkpoint_identity(root)
+    cached = read_checkpoint(args.checkpoint, identity, datetime.now(timezone.utc))
+    if cached is not None:
+        catalogue, details = cached
+        print(f"Reusing complete local catalogue checkpoint from {catalogue['checked_at_utc']}; no Etsy calls.", flush=True)
+    else:
+        with read_bridge(root, args.powershell) as get:
+            catalogue, details = acquire(root, get)
+        write_checkpoint(args.checkpoint, identity, catalogue, details)
+        print(f"Saved complete local catalogue checkpoint: {args.checkpoint}", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     json_write(args.output / "catalogue.json", catalogue)
     json_write(args.output / "listing-details.json", details)

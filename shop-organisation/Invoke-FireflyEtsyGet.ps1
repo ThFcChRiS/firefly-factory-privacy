@@ -141,6 +141,94 @@ function RootVariable($Node) {
     }
 }
 
+function Get-LocalFailureClass([string]$Message) {
+    switch -Regex ($Message) {
+        '^Blocked an Etsy request' { return 'resource-route-guard' }
+        '^Blocked OAuth refresh' { return 'oauth-endpoint-guard' }
+        '^OAuth refresh must|^Invalid OAuth refresh form' { return 'oauth-form-guard' }
+        '^The OAuth store|^The existing credential store|^The credential file changed' { return 'credential-read-guard' }
+        '^Credential persistence|^Blocked a write|^Credential JSON|^OAuth note properties' { return 'credential-write-guard' }
+        '^The OAuth endpoint did not return' { return 'oauth-response-shape' }
+        '^Expected one JSON object' { return 'resource-response-shape' }
+        'cannot bind parameter|parameter cannot be found|positional parameter|parameter set cannot be resolved' { return 'parameter-binding' }
+        'property .+ cannot be found|property .+ is not found' { return 'missing-property' }
+        'null-valued expression|cannot call a method on a null' { return 'null-expression' }
+        'cannot be retrieved because it has not been set|variable .+ cannot be retrieved' { return 'unset-variable' }
+        'could not find file|cannot find path' { return 'missing-local-file' }
+        'certificate|SSL connection|TLS' { return 'tls-or-certificate' }
+    }
+    return 'unclassified'
+}
+
+function Write-EtsyFailure($Record, [string]$Route, [string]$Style, [int]$DefinitionLine) {
+    $chain = @()
+    $statuses = @()
+    $binding = $null
+    $exception = $Record.Exception
+    $reason = Get-LocalFailureClass $exception.Message
+    while ($exception -and $chain.Count -lt 8) {
+        $kind = [ordered]@{ type = $exception.GetType().FullName }
+        if ($exception -is [Net.WebException]) { $kind.network = $exception.Status.ToString() }
+        if ($exception -is [Net.Sockets.SocketException]) { $kind.socket = $exception.SocketErrorCode.ToString() }
+        if ($exception.PSObject.Properties['Response'] -and $exception.Response -and
+            $exception.Response.PSObject.Properties['StatusCode']) {
+            $statuses += [int]$exception.Response.StatusCode
+        }
+        if ($exception -is [System.Management.Automation.ParameterBindingException]) {
+            $candidate = $exception.ParameterName
+            $binding = if ($candidate -in @('Uri','Method','Headers','TimeoutSec','ContentType','UserAgent',
+                'UseBasicParsing','Body','Path','LiteralPath','Raw','Encoding','Value','InputObject','MemberType',
+                'NotePropertyName','NotePropertyValue','Name','Force','PassThru','NoNewline','ErrorAction')) {
+                $candidate
+            } else { 'unresolved' }
+        }
+        if ($reason -eq 'unclassified') { $reason = Get-LocalFailureClass $exception.Message }
+        $chain += $kind
+        $exception = $exception.InnerException
+    }
+
+    $commands = @('EtsyGet','Invoke-RestMethod','Invoke-WebRequest','Get-Content','ConvertFrom-Json',
+        'ConvertTo-Json','Set-Content','Add-Member','Start-Sleep','Assert-ApprovedGet','Assert-EtsyRefresh',
+        'Save-EtsyRefreshProof','Get-EtsyStoreFile')
+    $command = $Record.InvocationInfo.MyCommand.Name
+    if ($command -notin $commands) { $command = $null }
+    $category = $Record.CategoryInfo.Category.ToString()
+    $errorId = ($Record.FullyQualifiedErrorId -split ',',2)[0]
+    if ($errorId -notin @('NamedParameterNotFound','PositionalParameterNotFound','ParameterBindingFailed',
+            'ParameterArgumentTransformationError','ParameterArgumentValidationError','ParameterArgumentValidationErrorNullNotAllowed',
+            'MissingMandatoryParameter','AmbiguousParameterSet','WebCmdletWebResponseException','WebCmdletIEDomNotSupportedException',
+            'InvokeMethodOnNull','PropertyNotFoundStrict','VariableIsUndefined','PathNotFound','ItemNotFoundException')) {
+        $errorId = $null
+    }
+
+    # The function is compiled from its AST extent, so its stack lines are relative.
+    # Match the stack shape only. Never emit script text, native messages or response bodies.
+    $frame = [regex]::Match([string]$Record.ScriptStackTrace, '(?im)^at EtsyGet, (?:<No file>|[^\r\n]+): line ([0-9]+)')
+    $sourceLine = if ($frame.Success) { $DefinitionLine + [int]$frame.Groups[1].Value - 1 } else { $null }
+    $bridgeLine = if ($Record.InvocationInfo.ScriptName -eq $PSCommandPath) { $Record.InvocationInfo.ScriptLineNumber } else { $null }
+    $status = if ($statuses.Count) { $statuses[-1] } else { $null }
+    $summary = [ordered]@{
+        event='etsy-get-failed'; route=$Route; argumentShape=$Style; phase=$script:etsyPhase
+        command=$command; originalSourceLine=$sourceLine; invocationLine=$Record.InvocationInfo.ScriptLineNumber
+        bridgeSourceLine=$bridgeLine; category=$category; errorId=$errorId; bindingParameter=$binding
+        reason=$reason; httpStatus=$status; exceptionChain=$chain
+    }
+    if ($script:etsyObservedUri) { $summary.observedUri = $script:etsyObservedUri }
+    [Console]::Error.WriteLine((ConvertTo-Json -InputObject $summary -Depth 8 -Compress))
+}
+
+function Set-EtsyRequestObservation([uri]$Uri, [string]$Method) {
+    # Show only the shape, approved host and approved path comparison. A URI may contain secrets.
+    $script:etsyObservedUri = [ordered]@{
+        scheme = if ($Uri.Scheme -eq 'https') { 'https' } else { 'other' }
+        host = if ($Uri.Host -in @('api.etsy.com','openapi.etsy.com')) { $Uri.Host } else { 'other' }
+        method = if ($Method -in @('GET','POST')) { $Method.ToUpperInvariant() } else { 'other' }
+        expectedPathAndQuery = ($Uri.PathAndQuery -ceq $script:expectedEtsyRequest)
+        hasQuery = [bool]$Uri.Query
+        isOAuthTokenPath = ($Uri.AbsolutePath -ceq '/v3/public/oauth/token')
+    }
+}
+
 function Assert-ApprovedGet([uri]$Uri, [string]$Method) {
     $shopPath = '/v3/application/shops/67777227'
     $approved = ($Uri.AbsolutePath -ceq "$shopPath/sections" -and -not $Uri.Query) -or
@@ -157,14 +245,20 @@ function Invoke-RestMethod {
     [CmdletBinding()]
     param([Parameter(Mandatory,Position=0)][uri]$Uri, [string]$Method='Get', [hashtable]$Headers,
           [int]$TimeoutSec=0, [string]$ContentType, [string]$UserAgent, [switch]$UseBasicParsing, $Body)
+    Set-EtsyRequestObservation $Uri $Method
     if ($Method -eq 'POST') {
+        $script:etsyPhase = 'oauth-guard'
         Assert-EtsyRefresh $Uri $Body $ContentType
+        $script:etsyPhase = 'native-oauth'
         $response = Microsoft.PowerShell.Utility\Invoke-RestMethod @PSBoundParameters -MaximumRedirection 0
+        $script:etsyPhase = 'oauth-response'
         Save-EtsyRefreshProof $response
         return $response
     }
+    $script:etsyPhase = 'resource-get-guard'
     Assert-ApprovedGet $Uri $Method
     if ($PSBoundParameters.ContainsKey('Body')) { throw 'Etsy resource GET requests cannot carry a body.' }
+    $script:etsyPhase = 'native-resource-get'
     Microsoft.PowerShell.Utility\Invoke-RestMethod @PSBoundParameters -MaximumRedirection 0
 }
 
@@ -172,8 +266,11 @@ function Invoke-WebRequest {
     [CmdletBinding()]
     param([Parameter(Mandatory)][uri]$Uri, [string]$Method='Get', [hashtable]$Headers,
           [int]$TimeoutSec=0, [string]$ContentType, [string]$UserAgent, [switch]$UseBasicParsing)
+    Set-EtsyRequestObservation $Uri $Method
+    $script:etsyPhase = 'resource-get-guard'
     Assert-ApprovedGet $Uri $Method
     $PSBoundParameters['UseBasicParsing'] = $true
+    $script:etsyPhase = 'native-resource-get'
     Microsoft.PowerShell.Utility\Invoke-WebRequest @PSBoundParameters -MaximumRedirection 0
 }
 
@@ -212,12 +309,17 @@ try {
     $apiOrigin = if ($arguments -match 'https://api\.etsy\.com/v3/application/') {
         'https://api.etsy.com'
     } else { 'https://openapi.etsy.com' }
+    $originalStyle = 'unresolved'
+    if ($arguments -match 'https://(?:openapi|api)\.etsy\.com/v3/application/') { $originalStyle = 'full' }
+    elseif ($arguments -match '/v3/application/shops/') { $originalStyle = 'application' }
+    elseif ($arguments -match '/shops/') { $originalStyle = 'relative' }
     if (-not $style) {
-        if ($arguments -match 'https://(?:openapi|api)\.etsy\.com/v3/application/') { $style = 'full' }
-        elseif ($arguments -match '/v3/application/shops/') { $style = 'application' }
-        elseif ($arguments -match '/shops/') { $style = 'relative' }
-        else { $issues += 'The December 6 call does not show a literal route shape. Set FIREFLY_ETSY_PATH_STYLE after reviewing the local call.' }
+        $style = $originalStyle
+        if ($style -eq 'unresolved') {
+            $issues += 'The December 6 call does not show a literal route shape. Set FIREFLY_ETSY_PATH_STYLE after reviewing the local call.'
+        }
     }
+    [Console]::Error.WriteLine("December 6 call argument shape: $originalStyle; current invocation shape: $style; original parameter: $($paramNames -join ', ').")
     if ($style -notin @('full','application','relative') -or $paramNames.Count -ne 1) {
         $issues += 'The locally inspected EtsyGet signature or route style is unsupported.'
     }
@@ -282,19 +384,19 @@ try {
         }
         Reset-EtsyAuthBoundary
         $script:expectedEtsyRequest = $request
+        $script:etsyPhase = 'invoke-original-function'
+        $script:etsyObservedUri = $null
         try {
-            $reply = EtsyGet $route 3>$null 4>$null 5>$null 6>$null
+            $nativeArgument = @{}
+            $nativeArgument[$paramNames[0]] = $route
+            $reply = EtsyGet @nativeArgument 3>$null 4>$null 5>$null 6>$null
+            $script:etsyPhase = 'decode-resource-response'
             if ($reply -is [Microsoft.PowerShell.Commands.WebResponseObject]) { $reply = $reply.Content }
             if ($reply -is [string]) { $reply = $reply | ConvertFrom-Json }
             if ($null -eq $reply -or $reply -is [array]) { throw 'Expected one JSON object.' }
             [Console]::Out.WriteLine((ConvertTo-Json -InputObject @{result=$reply} -Depth 60 -Compress))
         } catch {
-            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
-            $reason = $_.Exception.Message
-            if ($reason -match '^(Blocked (OAuth refresh|an Etsy request|a write)|The OAuth store|The existing credential store|The credential file changed|OAuth refresh must|Credential persistence requires|Credential JSON does not|OAuth note properties)') {
-                [Console]::Error.WriteLine($reason)
-            }
-            [Console]::Error.WriteLine("Existing EtsyGet failed on $request (HTTP $code; $($_.Exception.GetType().Name)).")
+            Write-EtsyFailure $_ $request $style $definition.Extent.StartLineNumber
             exit 3
         }
     }
